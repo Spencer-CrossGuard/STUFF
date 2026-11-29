@@ -13,6 +13,7 @@
         public string Error;
         public int Status;
         public int PromptTokens, CompletionTokens;
+        public List<string[]> ToolCalls = new List<string[]>();     // native tool calls the model made: { id, name, arguments as JSON text }
     }
 
     internal static class GenAiJson
@@ -219,14 +220,25 @@
         /// <summary>One request carrying the whole conversation so far. Each turn is { role, content }.</summary>
         public GenAiResult ChatMessages(string model, List<string[]> turns, int maxTokens, Action<string> onText)
         {
-            var result = new GenAiResult();
-            var built = new StringBuilder(",\"messages\":[");
+            var built = new StringBuilder("[");
             for (int t = 0; t < turns.Count; t++)
             {
                 if (t > 0) built.Append(',');
                 built.Append("{\"role\":").Append(GenAiJson.Quote(turns[t][0])).Append(",\"content\":").Append(GenAiJson.Quote(turns[t][1])).Append('}');
             }
-            string messages = built.Append("]}").ToString();
+            return ChatRaw(model, built.Append(']').ToString(), "", maxTokens, onText);
+        }
+
+        /// <summary>Native tool calling: the messages and the tool definitions are prebuilt JSON arrays. Any tool calls come back in the result.</summary>
+        public GenAiResult ChatTools(string model, string messagesJsonArray, string toolsJsonArray, int maxTokens, Action<string> onText)
+        {
+            return ChatRaw(model, messagesJsonArray, ",\"tools\":" + toolsJsonArray + ",\"tool_choice\":\"auto\"", maxTokens, onText);
+        }
+
+        private GenAiResult ChatRaw(string model, string messagesJsonArray, string extraFields, int maxTokens, Action<string> onText)
+        {
+            var result = new GenAiResult();
+            string messages = extraFields + ",\"messages\":" + messagesJsonArray + "}";
             string streamBody = "{\"model\":" + GenAiJson.Quote(model) + ",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":" + maxTokens + messages;
             string plainBody = "{\"model\":" + GenAiJson.Quote(model) + ",\"max_tokens\":" + maxTokens + messages;
             string body = streamBody;
@@ -264,6 +276,7 @@
         private static void ReadStream(StreamReader reader, GenAiResult result, Action<string> onText)
         {
             var text = new StringBuilder(); string line;
+            var callParts = new SortedDictionary<int, string[]>(); var callArgs = new Dictionary<int, StringBuilder>();
             while ((line = reader.ReadLine()) != null)
             {
                 if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
@@ -279,7 +292,18 @@
                 object delta = GenAiJson.Get(GenAiJson.At(GenAiJson.Get(chunk, "choices"), 0), "delta");
                 string piece = GenAiJson.Get(delta, "content") as string;
                 if (!string.IsNullOrEmpty(piece)) { text.Append(piece); if (onText != null) onText(piece); }
+                var calls = GenAiJson.Get(delta, "tool_calls") as List<object>;
+                if (calls != null)
+                    for (int k = 0; k < calls.Count; k++)
+                    {
+                        object call = calls[k]; object ix = GenAiJson.Get(call, "index"); int idx = ix is double ? (int)(double)ix : k;
+                        string[] cur; if (!callParts.TryGetValue(idx, out cur)) { cur = new string[] { "", "", "" }; callParts[idx] = cur; callArgs[idx] = new StringBuilder(); }
+                        string cid = GenAiJson.Get(call, "id") as string; if (!string.IsNullOrEmpty(cid)) cur[0] = cid;
+                        object fn = GenAiJson.Get(call, "function"); string fname = GenAiJson.Get(fn, "name") as string; if (!string.IsNullOrEmpty(fname)) cur[1] = fname;
+                        object fargs = GenAiJson.Get(fn, "arguments"); if (fargs is string) callArgs[idx].Append((string)fargs); else if (fargs != null) callArgs[idx].Append(TriageAgent.JsonText(fargs));
+                    }
             }
+            foreach (var part in callParts) { part.Value[2] = callArgs[part.Key].ToString(); result.ToolCalls.Add(part.Value); }
             result.Text = text.ToString();
         }
 
@@ -290,8 +314,16 @@
             if (error != null) { result.Error = (GenAiJson.Get(error, "message") as string) ?? "The service reported an error."; return; }
             object usage = GenAiJson.Get(doc, "usage");
             if (usage != null) ReadUsage(usage, result);
-            string content = GenAiJson.Get(GenAiJson.Get(GenAiJson.At(GenAiJson.Get(doc, "choices"), 0), "message"), "content") as string;
+            object message = GenAiJson.Get(GenAiJson.At(GenAiJson.Get(doc, "choices"), 0), "message");
+            string content = GenAiJson.Get(message, "content") as string;
             result.Text = content ?? "";
+            var calls = GenAiJson.Get(message, "tool_calls") as List<object>;
+            if (calls != null)
+                foreach (object call in calls)
+                {
+                    object fn = GenAiJson.Get(call, "function"); object fargs = GenAiJson.Get(fn, "arguments");
+                    result.ToolCalls.Add(new string[] { GenAiJson.Get(call, "id") as string ?? "", GenAiJson.Get(fn, "name") as string ?? "", fargs is string ? (string)fargs : (fargs == null ? "" : TriageAgent.JsonText(fargs)) });
+                }
             if (onText != null && result.Text.Length > 0) onText(result.Text);
         }
 

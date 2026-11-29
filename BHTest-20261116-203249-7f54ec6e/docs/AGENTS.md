@@ -95,6 +95,12 @@ A confirmed verdict is tied to the snapshot it was checked against. If triage is
 
 Phase 2 adds four tools: `list_findings`, `get_finding`, `edges_between` (direct relationships between two objects, read from the raw edge data) and `common_hops`. The verifier and explainer have their own tool allowlists; triage cannot call them. `node_info` now also shows the collected disabled flag.
 
+## Native tool calling and the text fallback
+
+Models whose id contains "withtools" (the marker list is in the config file, `nativeToolMarkers`) use the service's native tool calling: each tool is sent as a function definition, the model answers with structured tool calls, and the results go back as tool messages. This is faster and more reliable than parsing text. Each tool has an optional `reason` argument (shown in the Agents tab), and the model finishes by calling `final_answer`. Only the first call of a turn is run; extra parallel calls are answered "skipped, one call per turn". Every safeguard is the same as in text mode: allowlists, enabled flags, argument validation, retries, budgets and the "must use a tool first" rule are enforced in code.
+
+Each agent has a **Tools** setting in AI settings (Agents tab): `auto` (native for "withtools" models, text for the rest), `native` or `text`. If the service rejects native tool calling for a model on the first request, the run switches to the text protocol automatically and says so in the log. The Agents tab shows "(native tools)" next to the model when native calling is in use.
+
 ## How the model talks to the tools
 
 The service returns free text only (no native tool calling), so the prompt tells the model to reply with exactly one JSON object each turn:

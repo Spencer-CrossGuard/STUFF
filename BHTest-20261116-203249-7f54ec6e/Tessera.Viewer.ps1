@@ -4462,22 +4462,39 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
                 if (t > 0) built.Append(',');
                 built.Append("{\"role\":").Append(GenAiJson.Quote(turns[t][0])).Append(",\"content\":").Append(GenAiJson.Quote(turns[t][1])).Append('}');
             }
-            return ChatRaw(model, built.Append(']').ToString(), "", maxTokens, onText);
+            return ChatRaw(model, built.Append(']').ToString(), "", maxTokens, onText, true);
+        }
+
+        /// <summary>Same as ChatMessages but asks for JSON that matches a schema (response_format json_schema, strict). responseFormatJson is the whole response_format object.</summary>
+        public GenAiResult ChatMessagesFormat(string model, List<string[]> turns, int maxTokens, string responseFormatJson, Action<string> onText)
+        {
+            var built = new StringBuilder("[");
+            for (int t = 0; t < turns.Count; t++)
+            {
+                if (t > 0) built.Append(',');
+                built.Append("{\"role\":").Append(GenAiJson.Quote(turns[t][0])).Append(",\"content\":").Append(GenAiJson.Quote(turns[t][1])).Append('}');
+            }
+            return ChatRaw(model, built.Append(']').ToString(), ",\"response_format\":" + responseFormatJson, maxTokens, onText, false);
         }
 
         /// <summary>Native tool calling: the messages and the tool definitions are prebuilt JSON arrays. Any tool calls come back in the result.</summary>
         public GenAiResult ChatTools(string model, string messagesJsonArray, string toolsJsonArray, int maxTokens, Action<string> onText)
         {
-            return ChatRaw(model, messagesJsonArray, ",\"tools\":" + toolsJsonArray + ",\"tool_choice\":\"auto\"", maxTokens, onText);
+            return ChatRaw(model, messagesJsonArray, ",\"tools\":" + toolsJsonArray + ",\"tool_choice\":\"auto\"", maxTokens, onText, false);   // not streamed, as in the service's own examples
         }
 
-        private GenAiResult ChatRaw(string model, string messagesJsonArray, string extraFields, int maxTokens, Action<string> onText)
+        /// <summary>The request body. extraFields is zero or more ",\"name\":value" pairs (tools, tool_choice, response_format).</summary>
+        internal static string BodyFor(string model, int maxTokens, string extraFields, string messagesJsonArray, bool stream)
+        {
+            return "{\"model\":" + GenAiJson.Quote(model) + (stream ? ",\"stream\":true,\"stream_options\":{\"include_usage\":true}" : "") + ",\"max_tokens\":" + maxTokens + extraFields + ",\"messages\":" + messagesJsonArray + "}";
+        }
+
+        private GenAiResult ChatRaw(string model, string messagesJsonArray, string extraFields, int maxTokens, Action<string> onText, bool stream)
         {
             var result = new GenAiResult();
-            string messages = extraFields + ",\"messages\":" + messagesJsonArray + "}";
-            string streamBody = "{\"model\":" + GenAiJson.Quote(model) + ",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":" + maxTokens + messages;
-            string plainBody = "{\"model\":" + GenAiJson.Quote(model) + ",\"max_tokens\":" + maxTokens + messages;
-            string body = streamBody;
+            string streamBody = BodyFor(model, maxTokens, extraFields, messagesJsonArray, true);
+            string plainBody = BodyFor(model, maxTokens, extraFields, messagesJsonArray, false);
+            string body = stream ? streamBody : plainBody;
             for (int attempt = 0; attempt < 3; attempt++)
             {
                 try
@@ -7804,6 +7821,7 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
         public Func<AgentDefinition, string> BuildPrompt;
         public Func<object, string> ValidateAnswer;        // returns null when the final answer has the right shape
         public int MinSteps;                                // tool calls required before a final answer is accepted (0 for none)
+        public string AnswerSchema = "";                    // JSON schema of the final answer object (used for native final_answer and strict structured output)
         public bool Native;                                 // set per run: the model calls tools natively, so the prompt does not teach the JSON protocol
     }
 
@@ -7825,6 +7843,8 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
         public Func<string[], string, Dictionary<string, object>, string> ExecuteTool;    // (allowlist, tool, args) -> compact text
         public Func<string, string, string, int, int, GenAiResult> ModelNative;           // (model, messages JSON array, tools JSON array, maxReplyTokens, timeoutSeconds)
         public bool Native;                                                               // true: use native tool calling for this run
+        public string ResponseFormat = "";                                                // response_format JSON for the next text-mode request (the forced final answer); empty for none
+        public bool StructuredUnsupported;                                                // the service refused response_format once, so it is not used again this run
         public Action<string, string, string, string> Log;                                // (category, model, tool, text)
         public Action<string> Activity;                                                   // short live line for the UI
         public long Credits; public int Requests;                                         // this run's model usage
@@ -8059,11 +8079,12 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
                 sb.Append("{\"role\":").Append(GenAiJson.Quote(m.Role));
                 if (m.Role == "assistant" && m.Calls != null && m.Calls.Count > 0)
                 {
-                    sb.Append(",\"content\":").Append(string.IsNullOrEmpty(m.Content) ? "null" : GenAiJson.Quote(m.Content)).Append(",\"tool_calls\":[");
+                    if (!string.IsNullOrEmpty(m.Content)) sb.Append(",\"content\":").Append(GenAiJson.Quote(m.Content));     // the service's examples have no content key on a tool-call turn
+                    sb.Append(",\"tool_calls\":[");
                     for (int k = 0; k < m.Calls.Count; k++) sb.Append(k > 0 ? "," : "").Append("{\"id\":").Append(GenAiJson.Quote(m.Calls[k][0])).Append(",\"type\":\"function\",\"function\":{\"name\":").Append(GenAiJson.Quote(m.Calls[k][1])).Append(",\"arguments\":").Append(GenAiJson.Quote(m.Calls[k][2].Length == 0 ? "{}" : m.Calls[k][2])).Append("}}");
                     sb.Append(']');
                 }
-                else if (m.Role == "tool") sb.Append(",\"tool_call_id\":").Append(GenAiJson.Quote(m.ToolCallId)).Append(",\"name\":").Append(GenAiJson.Quote(m.Name)).Append(",\"content\":").Append(GenAiJson.Quote(m.Content ?? ""));
+                else if (m.Role == "tool") sb.Append(",\"tool_call_id\":").Append(GenAiJson.Quote(m.ToolCallId)).Append(",\"content\":").Append(GenAiJson.Quote(m.Content ?? ""));
                 else sb.Append(",\"content\":").Append(GenAiJson.Quote(m.Content ?? ""));
                 sb.Append('}');
             }
@@ -8071,7 +8092,9 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
         }
 
         /// <summary>The function definitions sent to the model: the agent's registered tools plus final_answer. Every tool also takes an optional reason.</summary>
-        public static string ToolsJson(List<AgentTool> tools, bool finalOnly)
+        public static string ToolsJson(List<AgentTool> tools, bool finalOnly) { return ToolsJson(tools, finalOnly, null); }
+
+        public static string ToolsJson(List<AgentTool> tools, bool finalOnly, string answerSchema)
         {
             var sb = new StringBuilder("["); int n = 0;
             if (!finalOnly)
@@ -8090,7 +8113,7 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
                     for (int r = 0; r < required.Count; r++) sb.Append(r > 0 ? "," : "").Append(GenAiJson.Quote(required[r]));
                     sb.Append("]}}}");
                 }
-            sb.Append(n++ > 0 ? "," : "").Append("{\"type\":\"function\",\"function\":{\"name\":\"final_answer\",\"description\":\"Give your final answer to the analyst. Call this once, when you are done. Put the answer object in the answer argument, in the shape given in your instructions.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"object\",\"description\":\"The answer object.\"}},\"required\":[\"answer\"]}}}");
+            sb.Append(n++ > 0 ? "," : "").Append("{\"type\":\"function\",\"function\":{\"name\":\"final_answer\",\"description\":\"Give your final answer to the analyst. Call this once, when you are done. Put the answer object in the answer argument, in the shape given in your instructions.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"answer\":" + (string.IsNullOrEmpty(answerSchema) ? "{\"type\":\"object\",\"description\":\"The answer object.\"}" : answerSchema) + "},\"required\":[\"answer\"]}}}");
             return sb.Append(']').ToString();
         }
 
@@ -8109,7 +8132,7 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
             AgentSettings cfg = AiConfig.Agent(agent.Name);
             var result = new AgentResult { Model = ctx.ModelId };
             var registered = AgentTools.Registered(agent.Tools); var toolNames = new List<string>(); foreach (AgentTool t in registered) toolNames.Add(t.Name);
-            string toolsJson = ToolsJson(registered, false), finalOnlyJson = ToolsJson(registered, true);
+            string toolsJson = ToolsJson(registered, false, agent.AnswerSchema), finalOnlyJson = ToolsJson(registered, true, agent.AnswerSchema);
             var msgs = new List<NMsg>();
             msgs.Add(new NMsg { Role = "system", Content = agent.BuildPrompt(agent) });
             msgs.Add(new NMsg { Role = "user", Content = "GOAL (from the analyst):\n" + goal + "\n\nYour functions, all working and connected to the data: " + string.Join(", ", toolNames.ToArray()) + ", final_answer.\nBegin by calling a function." });
@@ -8232,6 +8255,7 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
                     lastChance = true;
                     ctx.Log("info", result.Model, "", "Step budget (" + cfg.MaxSteps + ") reached; asking for the final answer now.");
                     turns.Add(new string[] { "user", "STEP BUDGET REACHED. You may not call any more tools. Reply now with your final answer as {\"final\": true, \"answer\": ...} using what you have found so far." });
+                    if (!ctx.StructuredUnsupported && agent.AnswerSchema.Length > 0) ctx.ResponseFormat = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"final_answer\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"final\":{\"type\":\"boolean\"},\"answer\":" + agent.AnswerSchema + "},\"required\":[\"final\",\"answer\"],\"additionalProperties\":false}}}";
                 }
                 if (result.TokensIn + result.TokensOut >= cfg.MaxTotalTokens) { result.Status = "token budget"; result.Error = "The token budget (" + cfg.MaxTotalTokens + ") was used up before a final answer."; return result; }
                 TrimHistory(turns, AiConfig.MaxHistoryChars);
@@ -8302,7 +8326,7 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
 
         public static AgentDefinition Definition()
         {
-            return new AgentDefinition { Name = "triage", Tools = Tools, BuildPrompt = Prompt, ValidateAnswer = ValidateAnswer, MinSteps = 1 };
+            return new AgentDefinition { Name = "triage", AnswerSchema = "{\"type\":\"object\",\"properties\":{\"ranked\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"candidate\":{\"type\":\"string\",\"description\":\"the candidate id\"},\"title\":{\"type\":\"string\"},\"rating\":{\"type\":\"string\",\"enum\":[\"high\",\"medium\",\"low\"]},\"summary\":{\"type\":\"string\"},\"hops\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"},\"verdict\":{\"type\":\"string\",\"enum\":[\"realistic\",\"doubtful\",\"unknown\"]},\"note\":{\"type\":\"string\"}},\"required\":[\"n\",\"verdict\",\"note\"],\"additionalProperties\":false}},\"evidence\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"candidate\",\"title\",\"rating\",\"summary\",\"hops\",\"evidence\"],\"additionalProperties\":false}},\"notes\":{\"type\":\"string\"}},\"required\":[\"ranked\",\"notes\"],\"additionalProperties\":false}", Tools = Tools, BuildPrompt = Prompt, ValidateAnswer = ValidateAnswer, MinSteps = 1 };
         }
 
         /// <summary>The answer must be { "ranked": [ { candidate, title, rating, summary, hops?, evidence? } ], "notes"? }.</summary>
@@ -8429,7 +8453,7 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
         public static readonly string[] Tools = new string[] { "get_finding", "candidate_path", "edges_between", "node_info", "find_node", "outgoing", "incoming", "group_members", "acl_edges", "shortest_path", "tier_zero", "describe_schema", "sql_select", "object_summary" };
         private static readonly string[] Results = new string[] { "supported", "contradicted", "unverifiable" };
 
-        public static AgentDefinition Definition() { return new AgentDefinition { Name = "verifier", Tools = Tools, BuildPrompt = Prompt, ValidateAnswer = ValidateAnswer, MinSteps = 1 }; }
+        public static AgentDefinition Definition() { return new AgentDefinition { Name = "verifier", AnswerSchema = "{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\",\"enum\":[\"confirmed\",\"rejected\"]},\"checks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"claim\":{\"type\":\"string\"},\"result\":{\"type\":\"string\",\"enum\":[\"supported\",\"contradicted\",\"unverifiable\"]},\"evidence\":{\"type\":\"string\"}},\"required\":[\"claim\",\"result\",\"evidence\"],\"additionalProperties\":false}},\"reason\":{\"type\":\"string\"}},\"required\":[\"verdict\",\"checks\",\"reason\"],\"additionalProperties\":false}", Tools = Tools, BuildPrompt = Prompt, ValidateAnswer = ValidateAnswer, MinSteps = 1 }; }
 
         /// <summary>The code-level gate: the saved path must exist and every hop must be a real traversable edge in the collected data.</summary>
         public static string PreCheck(string indexPath, string candidate)
@@ -8566,7 +8590,7 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
         public static readonly string[] Tools = new string[] { "describe_schema", "sql_select", "list_candidates", "candidate_path", "node_info", "find_node", "outgoing", "incoming", "group_members", "acl_edges", "shortest_path", "edges_between", "tier_zero", "overview", "object_summary", "snapshot_diff", "ad_query" };
         private static readonly string[] Ratings = new string[] { "high", "medium", "low" };
 
-        public static AgentDefinition Definition() { return new AgentDefinition { Name = "hunter", Tools = Tools, BuildPrompt = Prompt, ValidateAnswer = ValidateAnswer, MinSteps = 1 }; }
+        public static AgentDefinition Definition() { return new AgentDefinition { Name = "hunter", AnswerSchema = "{\"type\":\"object\",\"properties\":{\"leads\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"rating\":{\"type\":\"string\",\"enum\":[\"high\",\"medium\",\"low\"]},\"summary\":{\"type\":\"string\"},\"source\":{\"type\":\"string\",\"description\":\"object id or exact name\"},\"target\":{\"type\":\"string\",\"description\":\"object id or exact name it reaches, or an empty string when the lead is the object itself\"},\"evidence\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"title\",\"rating\",\"summary\",\"source\",\"target\",\"evidence\"],\"additionalProperties\":false}},\"notes\":{\"type\":\"string\"}},\"required\":[\"leads\",\"notes\"],\"additionalProperties\":false}", Tools = Tools, BuildPrompt = Prompt, ValidateAnswer = ValidateAnswer, MinSteps = 1 }; }
 
         public static string ValidateAnswer(object answer)
         {
@@ -8660,7 +8684,7 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
     {
         public static readonly string[] Tools = new string[] { "list_findings", "get_finding", "start_agent" };
 
-        public static AgentDefinition Definition() { return new AgentDefinition { Name = "coordinator", Tools = Tools, BuildPrompt = Prompt, ValidateAnswer = ValidateAnswer }; }
+        public static AgentDefinition Definition() { return new AgentDefinition { Name = "coordinator", AnswerSchema = "{\"type\":\"object\",\"properties\":{\"reply\":{\"type\":\"string\"}},\"required\":[\"reply\"],\"additionalProperties\":false}", Tools = Tools, BuildPrompt = Prompt, ValidateAnswer = ValidateAnswer }; }
 
         public static string ValidateAnswer(object answer)
         {
@@ -8697,7 +8721,7 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
     {
         public static readonly string[] Tools = new string[] { "list_findings", "get_finding", "common_hops", "candidate_path", "node_info", "outgoing", "incoming", "group_members", "acl_edges", "shortest_path", "tier_zero", "snapshot_diff", "object_summary", "overview" };
 
-        public static AgentDefinition Definition() { return new AgentDefinition { Name = "explainer", Tools = Tools, BuildPrompt = Prompt, ValidateAnswer = ValidateAnswer, MinSteps = 1 }; }
+        public static AgentDefinition Definition() { return new AgentDefinition { Name = "explainer", AnswerSchema = "{\"type\":\"object\",\"properties\":{\"story\":{\"type\":\"string\"},\"fix\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"},\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"breaks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"candidate ids the fix stops\"}},\"required\":[\"title\",\"why\",\"steps\",\"breaks\"],\"additionalProperties\":false},\"notes\":{\"type\":\"string\"}},\"required\":[\"story\",\"fix\",\"notes\"],\"additionalProperties\":false}", Tools = Tools, BuildPrompt = Prompt, ValidateAnswer = ValidateAnswer, MinSteps = 1 }; }
 
         public static string Goal(string scope)
         {
@@ -8967,7 +8991,18 @@ topics.Add("unsupported",new HelpEntry("unsupported","Collection and reports","U
                 ctx.Model = delegate(string m, List<string[]> turns, int maxTokens, int timeout)
                 {
                     if (AiConfig.DailyCreditLimit > 0 && usedAtStart + ctx.Credits >= AiConfig.DailyCreditLimit) return new GenAiResult { Error = "The daily credit limit (" + AiConfig.DailyCreditLimit.ToString("N0", CultureInfo.InvariantCulture) + ") was reached during this run." };
-                    GenAiResult r = client.ChatMessages(m, turns, maxTokens, null);
+                    GenAiResult r;
+                    if (ctx.ResponseFormat.Length > 0 && !ctx.StructuredUnsupported)
+                    {
+                        r = client.ChatMessagesFormat(m, turns, maxTokens, ctx.ResponseFormat, null);
+                        if (r.Error != null && (r.Status == 400 || r.Status == 422))
+                        {
+                            ctx.StructuredUnsupported = true; ctx.ResponseFormat = "";
+                            ctx.Log("info", m, "", "The service did not accept a schema-constrained reply (" + r.Error + "). Asking for the final answer as plain text instead.");
+                            r = client.ChatMessages(m, turns, maxTokens, null);
+                        }
+                    }
+                    else r = client.ChatMessages(m, turns, maxTokens, null);
                     if (r.Error != null) return r;
                     GenAiSession.Requests++;
                     int tin = r.PromptTokens, tout = r.CompletionTokens; bool estimated = false;

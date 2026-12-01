@@ -227,22 +227,39 @@
                 if (t > 0) built.Append(',');
                 built.Append("{\"role\":").Append(GenAiJson.Quote(turns[t][0])).Append(",\"content\":").Append(GenAiJson.Quote(turns[t][1])).Append('}');
             }
-            return ChatRaw(model, built.Append(']').ToString(), "", maxTokens, onText);
+            return ChatRaw(model, built.Append(']').ToString(), "", maxTokens, onText, true);
+        }
+
+        /// <summary>Same as ChatMessages but asks for JSON that matches a schema (response_format json_schema, strict). responseFormatJson is the whole response_format object.</summary>
+        public GenAiResult ChatMessagesFormat(string model, List<string[]> turns, int maxTokens, string responseFormatJson, Action<string> onText)
+        {
+            var built = new StringBuilder("[");
+            for (int t = 0; t < turns.Count; t++)
+            {
+                if (t > 0) built.Append(',');
+                built.Append("{\"role\":").Append(GenAiJson.Quote(turns[t][0])).Append(",\"content\":").Append(GenAiJson.Quote(turns[t][1])).Append('}');
+            }
+            return ChatRaw(model, built.Append(']').ToString(), ",\"response_format\":" + responseFormatJson, maxTokens, onText, false);
         }
 
         /// <summary>Native tool calling: the messages and the tool definitions are prebuilt JSON arrays. Any tool calls come back in the result.</summary>
         public GenAiResult ChatTools(string model, string messagesJsonArray, string toolsJsonArray, int maxTokens, Action<string> onText)
         {
-            return ChatRaw(model, messagesJsonArray, ",\"tools\":" + toolsJsonArray + ",\"tool_choice\":\"auto\"", maxTokens, onText);
+            return ChatRaw(model, messagesJsonArray, ",\"tools\":" + toolsJsonArray + ",\"tool_choice\":\"auto\"", maxTokens, onText, false);   // not streamed, as in the service's own examples
         }
 
-        private GenAiResult ChatRaw(string model, string messagesJsonArray, string extraFields, int maxTokens, Action<string> onText)
+        /// <summary>The request body. extraFields is zero or more ",\"name\":value" pairs (tools, tool_choice, response_format).</summary>
+        internal static string BodyFor(string model, int maxTokens, string extraFields, string messagesJsonArray, bool stream)
+        {
+            return "{\"model\":" + GenAiJson.Quote(model) + (stream ? ",\"stream\":true,\"stream_options\":{\"include_usage\":true}" : "") + ",\"max_tokens\":" + maxTokens + extraFields + ",\"messages\":" + messagesJsonArray + "}";
+        }
+
+        private GenAiResult ChatRaw(string model, string messagesJsonArray, string extraFields, int maxTokens, Action<string> onText, bool stream)
         {
             var result = new GenAiResult();
-            string messages = extraFields + ",\"messages\":" + messagesJsonArray + "}";
-            string streamBody = "{\"model\":" + GenAiJson.Quote(model) + ",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":" + maxTokens + messages;
-            string plainBody = "{\"model\":" + GenAiJson.Quote(model) + ",\"max_tokens\":" + maxTokens + messages;
-            string body = streamBody;
+            string streamBody = BodyFor(model, maxTokens, extraFields, messagesJsonArray, true);
+            string plainBody = BodyFor(model, maxTokens, extraFields, messagesJsonArray, false);
+            string body = stream ? streamBody : plainBody;
             for (int attempt = 0; attempt < 3; attempt++)
             {
                 try

@@ -95,6 +95,12 @@ A confirmed verdict is tied to the snapshot it was checked against. If triage is
 
 Phase 2 adds four tools: `list_findings`, `get_finding`, `edges_between` (direct relationships between two objects, read from the raw edge data) and `common_hops`. The verifier and explainer have their own tool allowlists; triage cannot call them. `node_info` now also shows the collected disabled flag.
 
+## Request format (follows the genai.mil examples)
+
+Native tool calls use the service's OpenAI-compatible format: the `tools` array with function schemas and `tool_choice: "auto"`; the model's tool-call turn is sent back without a content key; each result goes back as `role: "tool"` with the matching `tool_call_id` and `content`. Native requests are not streamed, as in the service's own examples. `final_answer` carries a real JSON schema for each agent's answer, so the model is told the exact shape.
+
+In text-protocol mode, when an agent runs out of steps and must give its final answer, the request uses `response_format` with `json_schema` and `strict: true` so the reply matches the answer schema. If the service rejects that (HTTP 400 or 422), the run says so in the log and asks for plain text instead, once.
+
 ## Blank or odd model replies
 
 The reader accepts the common reply shapes: normal and streamed chat replies, tool calls (current and older `function_call` style), Gemini style `candidates` parts, and reasoning text sent apart from the answer (`reasoning_content`). If a model sends only reasoning and no answer, the reasoning text is used as the reply and the log says so. If a reply has neither text nor tool calls, the log and the Agents tab show "EMPTY REPLY" with the finish reason and the first part of the raw response from the service, instead of a blank line, so the cause can be seen (for example a content filter, a length cut-off, or a format the reader does not know).

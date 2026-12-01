@@ -1665,7 +1665,9 @@
                 if (tin == 0 && tout == 0) { tin = json.Length / 4; tout = (reply.Text ?? "").Length / 4; }
                 result.TokensIn += tin; result.TokensOut += tout;
                 var calls = new List<string[]>(); foreach (string[] c in reply.ToolCalls) calls.Add(new string[] { c[0].Length > 0 ? c[0] : "call_" + (++callCounter), c[1], c[2] });
+                if (string.IsNullOrWhiteSpace(reply.Text) && calls.Count == 0 && (reply.Reasoning ?? "").Trim().Length > 0) { reply.Text = reply.Reasoning; ctx.Log("info", result.Model, "", "The service returned its reasoning but no answer text; using the reasoning text as the reply."); }
                 var shown = new StringBuilder(reply.Text ?? ""); foreach (string[] c in calls) shown.Append("\n[tool call] ").Append(c[1]).Append(' ').Append(c[2]);
+                if (shown.ToString().Trim().Length == 0) shown.Append(AgentRunner.EmptyReply(reply));
                 ctx.Log("model_response", result.Model, "", shown.ToString().Trim());
 
                 if (calls.Count == 0)
@@ -1730,6 +1732,13 @@
             }
         }
 
+        /// <summary>What to show when a reply has neither text nor tool calls: why it ended and the start of what the service actually sent.</summary>
+        public static string EmptyReply(GenAiResult reply)
+        {
+            string raw = (reply.Raw ?? "").Trim();
+            return "(EMPTY REPLY: no text and no tool calls" + ((reply.FinishReason ?? "").Length > 0 ? ", finish reason: " + reply.FinishReason : "") + ". " + (raw.Length > 0 ? "Start of the raw response from the service:\n" + (raw.Length > 1500 ? raw.Substring(0, 1500) + "..." : raw) : "The service sent an empty body.") + ")";
+        }
+
         private static AgentResult RunText(AgentDefinition agent, AgentRunContext ctx, string goal)
         {
             AgentSettings cfg = AiConfig.Agent(agent.Name);
@@ -1760,7 +1769,8 @@
                 int tin = reply.PromptTokens, tout = reply.CompletionTokens;
                 if (tin == 0 && tout == 0) { tin = chars / 4; tout = (reply.Text ?? "").Length / 4; }
                 result.TokensIn += tin; result.TokensOut += tout;
-                ctx.Log("model_response", result.Model, "", reply.Text ?? "");
+                if (string.IsNullOrWhiteSpace(reply.Text) && (reply.Reasoning ?? "").Trim().Length > 0) { reply.Text = reply.Reasoning; ctx.Log("info", result.Model, "", "The service returned its reasoning but no answer text; using the reasoning text as the reply."); }
+                ctx.Log("model_response", result.Model, "", string.IsNullOrWhiteSpace(reply.Text) ? EmptyReply(reply) : reply.Text);
                 Parsed parsed;
                 try { parsed = Parse(reply.Text, agent); }
                 catch (FormatException ex) { parsed = new Parsed { Error = "Your reply was not valid JSON (" + ex.Message + ")." }; }

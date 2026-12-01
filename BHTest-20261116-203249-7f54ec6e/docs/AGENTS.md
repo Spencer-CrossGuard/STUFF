@@ -95,6 +95,10 @@ A confirmed verdict is tied to the snapshot it was checked against. If triage is
 
 Phase 2 adds four tools: `list_findings`, `get_finding`, `edges_between` (direct relationships between two objects, read from the raw edge data) and `common_hops`. The verifier and explainer have their own tool allowlists; triage cannot call them. `node_info` now also shows the collected disabled flag.
 
+## Blank or odd model replies
+
+The reader accepts the common reply shapes: normal and streamed chat replies, tool calls (current and older `function_call` style), Gemini style `candidates` parts, and reasoning text sent apart from the answer (`reasoning_content`). If a model sends only reasoning and no answer, the reasoning text is used as the reply and the log says so. If a reply has neither text nor tool calls, the log and the Agents tab show "EMPTY REPLY" with the finish reason and the first part of the raw response from the service, instead of a blank line, so the cause can be seen (for example a content filter, a length cut-off, or a format the reader does not know).
+
 ## Native tool calling and the text fallback
 
 Models whose id contains "withtools" (the marker list is in the config file, `nativeToolMarkers`) use the service's native tool calling: each tool is sent as a function definition, the model answers with structured tool calls, and the results go back as tool messages. This is faster and more reliable than parsing text. Each tool has an optional `reason` argument (shown in the Agents tab), and the model finishes by calling `final_answer`. Only the first call of a turn is run; extra parallel calls are answered "skipped, one call per turn". Every safeguard is the same as in text mode: allowlists, enabled flags, argument validation, retries, budgets and the "must use a tool first" rule are enforced in code.

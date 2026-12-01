@@ -14,6 +14,7 @@
         public int Status;
         public int PromptTokens, CompletionTokens;
         public List<string[]> ToolCalls = new List<string[]>();     // native tool calls the model made: { id, name, arguments as JSON text }
+        public string Raw = "", FinishReason = "", Reasoning = "";   // start of the raw reply, why it ended, and any reasoning text the service sent apart from the answer
     }
 
     internal static class GenAiJson
@@ -276,9 +277,10 @@
         private static void ReadStream(StreamReader reader, GenAiResult result, Action<string> onText)
         {
             var text = new StringBuilder(); string line;
-            var callParts = new SortedDictionary<int, string[]>(); var callArgs = new Dictionary<int, StringBuilder>();
+            var callParts = new SortedDictionary<int, string[]>(); var callArgs = new Dictionary<int, StringBuilder>(); var raw = new StringBuilder(); var reasoning = new StringBuilder();
             while ((line = reader.ReadLine()) != null)
             {
+                if (raw.Length < 4000 && line.Length > 0) raw.Append(line.Length > 600 ? line.Substring(0, 600) + "..." : line).Append('\n');
                 if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
                 string payload = line.Substring(5).Trim();
                 if (payload.Length == 0) continue;
@@ -289,8 +291,18 @@
                 if (error != null) { result.Error = (GenAiJson.Get(error, "message") as string) ?? "The service reported an error."; break; }
                 object usage = GenAiJson.Get(chunk, "usage");
                 if (usage != null) ReadUsage(usage, result);
-                object delta = GenAiJson.Get(GenAiJson.At(GenAiJson.Get(chunk, "choices"), 0), "delta");
+                object choice0 = GenAiJson.At(GenAiJson.Get(chunk, "choices"), 0);
+                object delta = GenAiJson.Get(choice0, "delta") ?? GenAiJson.Get(choice0, "message");
+                string finish = GenAiJson.Get(choice0, "finish_reason") as string; if (!string.IsNullOrEmpty(finish)) result.FinishReason = finish;
+                string think = (GenAiJson.Get(delta, "reasoning_content") as string) ?? (GenAiJson.Get(delta, "reasoning") as string); if (!string.IsNullOrEmpty(think)) reasoning.Append(think);
                 string piece = GenAiJson.Get(delta, "content") as string;
+                object legacy = GenAiJson.Get(delta, "function_call");
+                if (legacy != null)
+                {
+                    string[] cur0; if (!callParts.TryGetValue(0, out cur0)) { cur0 = new string[] { "", "", "" }; callParts[0] = cur0; callArgs[0] = new StringBuilder(); }
+                    string lname = GenAiJson.Get(legacy, "name") as string; if (!string.IsNullOrEmpty(lname)) cur0[1] = lname;
+                    object largs = GenAiJson.Get(legacy, "arguments"); if (largs is string) callArgs[0].Append((string)largs); else if (largs != null) callArgs[0].Append(TriageAgent.JsonText(largs));
+                }
                 if (!string.IsNullOrEmpty(piece)) { text.Append(piece); if (onText != null) onText(piece); }
                 var calls = GenAiJson.Get(delta, "tool_calls") as List<object>;
                 if (calls != null)
@@ -304,7 +316,7 @@
                     }
             }
             foreach (var part in callParts) { part.Value[2] = callArgs[part.Key].ToString(); result.ToolCalls.Add(part.Value); }
-            result.Text = text.ToString();
+            result.Text = text.ToString(); result.Raw = raw.ToString(); result.Reasoning = reasoning.ToString();
         }
 
         private static void ReadBody(string body, GenAiResult result, Action<string> onText)
@@ -314,8 +326,24 @@
             if (error != null) { result.Error = (GenAiJson.Get(error, "message") as string) ?? "The service reported an error."; return; }
             object usage = GenAiJson.Get(doc, "usage");
             if (usage != null) ReadUsage(usage, result);
-            object message = GenAiJson.Get(GenAiJson.At(GenAiJson.Get(doc, "choices"), 0), "message");
-            string content = GenAiJson.Get(message, "content") as string;
+            result.Raw = body == null ? "" : (body.Length > 4000 ? body.Substring(0, 4000) + "..." : body);
+            object choice0 = GenAiJson.At(GenAiJson.Get(doc, "choices"), 0);
+            object message = GenAiJson.Get(choice0, "message");
+            string finish = GenAiJson.Get(choice0, "finish_reason") as string; if (!string.IsNullOrEmpty(finish)) result.FinishReason = finish;
+            result.Reasoning = (GenAiJson.Get(message, "reasoning_content") as string) ?? (GenAiJson.Get(message, "reasoning") as string) ?? "";
+            object legacy = GenAiJson.Get(message, "function_call");
+            if (legacy != null) { object la = GenAiJson.Get(legacy, "arguments"); result.ToolCalls.Add(new string[] { "", GenAiJson.Get(legacy, "name") as string ?? "", la is string ? (string)la : (la == null ? "" : TriageAgent.JsonText(la)) }); }
+            object cand = GenAiJson.At(GenAiJson.Get(doc, "candidates"), 0);
+            var parts = GenAiJson.Get(GenAiJson.Get(cand, "content"), "parts") as List<object>;
+            var partText = new StringBuilder();
+            if (message == null && parts != null)
+                foreach (object part in parts)
+                {
+                    string pt = GenAiJson.Get(part, "text") as string; if (pt != null) partText.Append(pt);
+                    object fc = GenAiJson.Get(part, "functionCall");
+                    if (fc != null) { object fa = GenAiJson.Get(fc, "args"); result.ToolCalls.Add(new string[] { "", GenAiJson.Get(fc, "name") as string ?? "", fa is string ? (string)fa : (fa == null ? "{}" : TriageAgent.JsonText(fa)) }); }
+                }
+            string content = (GenAiJson.Get(message, "content") as string) ?? (partText.Length > 0 ? partText.ToString() : null);
             result.Text = content ?? "";
             var calls = GenAiJson.Get(message, "tool_calls") as List<object>;
             if (calls != null)
